@@ -1,0 +1,13 @@
+# macOS 系统文件
+.DS_Store
+
+# 转换工作目录内容（保留文件夹结构，不提交文件）
+pdf2word/input/*
+pdf2word/output/*
+!pdf2word/input/.gitkeep
+!pdf2word/output/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
