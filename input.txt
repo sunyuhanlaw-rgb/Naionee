@@ -1,0 +1,48 @@
+# ============================================================
+# 网页增量抓取输入清单
+# 格式（每行一条，竖线 | 分隔，共 5 或 6 个字段）：
+#   类型 | 来源 | 主题 | 链接 | 文件夹名称 [| 附件]
+#
+# 行为说明：
+#   - 类型/来源/主题为手动输入的命名要素；留空则类型默认「网页」、
+#     来源自动取网页域名、主题自动取页面标题
+#   - 第 6 列填「附件」= 下载网页附件（docx 优先、pdf 兜底）转 markdown；
+#     附件转完入库后，原始 docx/pdf 自动移入废纸篓（可找回），不留下载文件夹。
+#     缺省 = 抓网页正文。示例：
+#     法律法规 | 国家法律法规数据库 | 海事法院受案范围 |
+#     https://flk.npc.gov.cn/detail?id=402881e45ffb5c4c015ffb932a8504c4 | 海事海商与涉外 | 附件
+#   - 新链接：直接抓取下载
+#   - 抓过的链接：自动比对内容，有更新才覆盖下载，无更新自动跳过
+#   - 命名规范：类型-YYYYMMDD-来源-主题.md（YYYYMMDD 为首次下载日期）
+#   - 保存位置：知识库/<文件夹名称>/<类型子文件夹>/
+#     类型子文件夹按顺序编号：法律法规→00-法律法规、裁判文书→01-裁判文书、
+#     问答新闻→02-问答新闻、合同文本→03-合同文本、法律文书→04-法律文书；
+#     无法归类时回退 知识库/<文件夹名称>/00-原始材料/
+#   - 每条链接整体处理限时 3 分钟，超时/元素未找到自动跳过并记入 抓取错误.log
+#   - 保存前自动数据清洗（删页眉页脚/页码、删脚注标记、修复断行、
+#     章/节/条补 Markdown 标题、统一中文标点、清零宽/乱码字符）
+#
+# 以 # 开头的行和空行会被忽略。
+# ============================================================
+
+
+法律法规 | 商务部 | 海商法 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=104015 | 海事海商与涉外
+法律法规 | 商务部 | 海关法 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=90358 | 海事海商与涉外
+法律法规 | 商务部 | 港口法 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=66097 | 海事海商与涉外
+法律法规 | 商务部 | 国际海运条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=103896 | 海事海商与涉外
+法律法规 | 商务部 | 长江河道采砂管理条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=97735 | 海事海商与涉外
+法律法规 | 商务部 | 船员条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=97740 | 海事海商与涉外
+法律法规 | 商务部 | 进出口商品检验法实施条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=94679 | 海事海商与涉外
+法律法规 | 商务部 | 海关稽查条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=94689 | 海事海商与涉外
+法律法规 | 商务部 | 国际航行船舶进出中华人民共和国口岸检查办法 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=66791 | 海事海商与涉外
+法律法规 | 商务部 | 内河交通安全管理条例 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=66822 | 海事海商与涉外
+法律法规 | 商务部 | 海上保险纠纷案件若干问题的规定 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=102774 | 海事海商与涉外
+法律法规 | 商务部 | 关于审理涉船员纠纷案件若干问题的规定 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=87220 | 海事海商与涉外
+法律法规 | 商务部 | 关于审理船舶碰撞纠纷案件若干问题的规定 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=272 | 海事海商与涉外
+法律法规 | 商务部 | 关于审理海上保险纠纷案件若干问题的规定 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=12588 | 海事海商与涉外
+法律法规 | 商务部 | 海事诉讼特别程序法 | https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=62772| 海事海商与涉外
+法律法规 | 国家法律法规数据库 | 无单放货 | https://flk.npc.gov.cn/detail?id=ff808181799def980179abf2930e1131&fileId=&type=&title=最高人民法院关于审理无正本提单交付货物案件适用法律若干问题的规定| 海事海商与涉外 | 附件
+法律法规 | 国家法律法规数据库 | 海事法院受案范围 | https://flk.npc.gov.cn/detail?id=402881e45ffb5c4c015ffb932a8504c4&fileId=&type=&title=最高人民法院关于海事法院受理案件范围的规定| 海事海商与涉外 | 附件
+法律法规 | 北大法宝 | 民法典 | https://www.pkulaw.com/chl/aa00daaeb5a4fe4ebdfb.html?keyword=民法典&way=listView| 海事海商与涉外  | 附件
+
+
