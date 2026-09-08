@@ -1,0 +1,9 @@
+# 可选依赖：启用「第2层 中文NER（CLUENER）」与「第3层 英文LLM（本地 privacy-filter 模式）」所需的深度学习运行时
+# 安装：pip install -r requirements-ai.txt
+# 说明：
+#   - 第2层 CLUENER 模型（uer/roberta-base-finetuned-cluener2020-chinese，约 400MB）首次运行自动下载到 ~/.cache/huggingface/
+#   - 未安装本文件依赖时，脚本自动降级为「第1层 正则规则层」，其余功能不受影响；
+#     运行报告会显示 ②中文NER层: 未启用(缺依赖...)
+#   - 第3层默认走 OpenAI 兼容 API（无需本文件）；如需本地模型（openai/privacy-filter，约2.6GB）可自行配置
+torch>=2.0
+transformers>=4.40,<5

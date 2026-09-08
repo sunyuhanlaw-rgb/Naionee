@@ -185,6 +185,30 @@ SUMMARY_STOP_KEYWORDS = ("如不服本判决", "如不服本裁定", "本判决�
 # 船名 / 具体日期 / 具体金额 三组遮盖（默认仅“合同文本”；如也用于“合同”可自行加项）
 EXTRA_MASK_TYPES = ("合同文本",)
 
+# ---------------------------------------------------------------------------
+# ★ 三层检测机制（架构参考开源项目 legal-anonymizer）
+#   第1层 正则规则层：始终启用，见上方 MASK_ON 各项与 masker 段全量正则/角色规则
+#   第2层 中文 NER 层（CLUENER）：CN_NER_ENABLED=True 时尝试加载
+#        transformers + uer/roberta-base-finetuned-cluener2020-chinese；
+#        依赖(torch/transformers)或模型缺失/加载失败时自动降级为仅正则层，
+#        不影响结果正确性、只影响“无角色上下文的姓名/公司”召回，运行报告会给出启用方法。
+#   第3层 英文 LLM 层（可选，默认关闭）：处理英文/拉丁文字法律文本中的
+#        人名/公司/邮箱/电话/地址/密钥等；走 OpenAI 兼容 chat 接口（可用
+#        OpenAI / DeepSeek / Kimi / 本地 Ollama(vLLM) 等），密钥建议用环境变量提供。
+# ---------------------------------------------------------------------------
+CN_NER_ENABLED = True
+CN_NER_MODEL = os.environ.get("LDP_CN_NER_MODEL",
+                              "uer/roberta-base-finetuned-cluener2020-chinese")
+CN_NER_MIN_SCORE = 0.70            # CLUENER 置信阈值（≥0.7 压低误报）
+CN_NER_MAX_CHARS = 380             # 单段最大字符数（模型 max_position 512，留安全余量）
+
+LLM_ENABLED = False                # 英文 LLM 层总开关（默认关闭）
+LLM_API_KEY = os.environ.get("LDP_LLM_API_KEY", "")     # 建议用环境变量，勿硬编码
+LLM_BASE_URL = os.environ.get("LDP_LLM_BASE_URL", "https://api.openai.com/v1")
+LLM_MODEL = os.environ.get("LDP_LLM_MODEL", "gpt-4o-mini")
+LLM_TIMEOUT = 60
+
+
 # 输出 metadata.json 的 schema 标记（与既有知识库风格一致）
 METADATA_SCHEMA = "localdoc-metadata"
 METADATA_VERSION = 1
@@ -746,7 +770,7 @@ local_doc_processor / masker.py —— 敏感信息脱敏模块
 设计取舍：
   * 采取“宁可漏、不可错伤”的原则——脱敏最怕把判决书里的法院名、案号、程序性用语
     一起盖掉；对拿不准的（如中段叙事的公司名）宁可保持原文，靠白名单与人工复核兜底。
-  * 白名单（MASK_WHITELIST，默认留空）在脱敏前替换为哨兵、脱敏后原样还原。
+  * 白名单（MASK_WHITELIST，默认含本所名称）在脱敏前替换为哨兵、脱敏后原样还原。
 """
 import re
 
@@ -1170,6 +1194,346 @@ def mask_text(text):
 
     text = _restore_whitelist(text, tokens)
     return text, stats
+
+# =====================================================================
+# 三层检测机制（架构参考开源项目 legal-anonymizer）
+#   ① 正则规则层：上方 mask_text（全量正则 + 角色上下文）—— 始终启用
+#   ② 中文 NER 层（CLUENER）：基于原文先识别 姓名/公司，再交规则层；
+#      法院/检察院/政府/机构 一律保留不盖；依赖缺失自动降级（宁漏勿错伤）。
+#   ③ 英文 LLM 层（可选，默认关闭）：OpenAI 兼容接口处理英文/拉丁法律文本。
+# 入口：mask_with_layers(text) —— 白名单保护 → NER 层 → 正则层 → 还原白名单。
+# =====================================================================
+_CN_ORG_STOP = ("人民法院", "人民检察院", "中级法院", "高级法院", "海事法院", "法院",
+                "检察院", "公安局", "公安厅", "司法局", "司法厅", "人民政府", "政府",
+                "管理委员会", "委员会", "管理局", "办事处", "街道办事处", "镇党委",
+                "党委", "监察委员会", "纪检组")
+_CN_NAME_TAIL = "的了过是为与和或及在向对此本等所人员"
+_CN_NAME_STOP = {"人民法院", "人民检察院", "中级人民法院", "高级人民法院", "海事法院",
+                 "一审", "二审", "再审", "上诉", "抗诉", "诉讼", "法律"}
+_CN_LLM_STATE = {"state": "待检测", "detail": ""}
+_EN_LLM_STATE = {"state": "待检测", "detail": ""}
+
+
+class _CnNerLayer(object):
+    """CLUENER 中文命名实体识别遮盖层：懒加载 + 进程单例 + 优雅降级。"""
+    _shared = None
+
+    def __init__(self):
+        self._pipe = None
+        self._tried = False
+
+    @classmethod
+    def shared(cls):
+        if cls._shared is None:
+            cls._shared = cls()
+        return cls._shared
+
+    def _ensure(self):
+        """加载 pipeline；缺失依赖/加载失败时记录原因并返回 False（不抛异常）。"""
+        if self._pipe is not None:
+            return True
+        if self._tried:
+            return False
+        self._tried = True
+        try:
+            import torch  # noqa: F401
+            from transformers import AutoModelForTokenClassification, AutoTokenizer, pipeline
+        except Exception as e:
+            name = getattr(e, "name", "")
+            _CN_LLM_STATE.update(
+                state="未启用(缺依赖: %s)" % (name or e.__class__.__name__),
+                detail="请安装：pip install torch transformers")
+            return False
+        try:
+            import torch
+            if torch.cuda.is_available():
+                dev = "cuda"
+            elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+                dev = "mps"
+            else:
+                dev = "cpu"
+            tok = AutoTokenizer.from_pretrained(CN_NER_MODEL)
+            mdl = AutoModelForTokenClassification.from_pretrained(CN_NER_MODEL)
+            self._pipe = pipeline(task="token-classification", model=mdl, tokenizer=tok,
+                                  aggregation_strategy="simple", device=dev)
+            _CN_LLM_STATE.update(state="已启用(%s, %s)" % (dev, CN_NER_MODEL), detail="")
+            return True
+        except Exception as e:
+            _CN_LLM_STATE.update(state="未启用(模型加载失败)",
+                                 detail="%s（%s）" % (CN_NER_MODEL, e))
+            return False
+
+    @staticmethod
+    def _ok(ent, label):
+        """实体是否参与遮盖：只放行 姓名/含商号后缀的公司；法院/机构/地址等一律保留。"""
+        if not ent or not any("\u4e00" <= c <= "\u9fff" for c in ent):
+            return False
+        if label == "name":
+            if not (2 <= len(ent) <= 6):
+                return False
+            if ent[-1] in _CN_NAME_TAIL or ent in _CN_NAME_STOP:
+                return False
+            if any(w in ent for w in _CN_ORG_STOP):
+                return False
+            return True
+        if label == "company":
+            if len(ent) < 3:
+                return False
+            if any(w in ent for w in _CN_ORG_STOP):
+                return False
+            # 无商号后缀的片段（简写/误报）不盖：宁漏勿错伤
+            if not any(k in ent for k in ("公司", "集团", "厂", "事务所", "银行")):
+                return False
+            return True
+        return False  # address / government / institution / position / book / movie ... 不盖
+
+    def detect(self, text):
+        """返回 [(实体, label, start), ...]，label ∈ {name, company}，长实体优先。"""
+        if not text or not self._ensure():
+            return []
+        hits = []
+        offset = 0
+        for chunk in _cn_layer_chunks(text, CN_NER_MAX_CHARS):
+            try:
+                spans = self._pipe(chunk)
+            except Exception:
+                offset += len(chunk)
+                continue
+            for sp in spans:
+                label = sp.get("entity_group") or sp.get("entity") or ""
+                for pre in ("B-", "I-", "E-", "S-"):
+                    if label.startswith(pre):
+                        label = label[len(pre):]
+                        break
+                try:
+                    score = float(sp.get("score", 1.0))
+                except Exception:
+                    score = 0.0
+                if score < CN_NER_MIN_SCORE:
+                    continue
+                st = int(sp.get("start", 0)) + offset
+                en = int(sp.get("end", 0)) + offset
+                ent = text[st:en].strip()
+                if len(ent) < 2 or not self._ok(ent, label):
+                    continue
+                hits.append((ent, label, st))
+            offset += len(chunk)
+        seen = set()
+        out = []
+        for h in sorted(hits, key=lambda x: -len(x[0])):
+            if h[0] in seen:
+                continue
+            seen.add(h[0])
+            out.append(h)
+        return out
+
+    def mask(self, text):
+        """对文本执行 NER 层遮盖，返回 (新文本, {name:n, company:n})。"""
+        stats = {"name": 0, "company": 0}
+        if not text:
+            return text or "", stats
+        if not self._ensure():
+            return text, stats
+        hits = self.detect(text)
+        for ent, label, _ in hits:
+            cnt = text.count(ent)
+            if cnt <= 0:
+                continue
+            masked = _mask_person(ent) if label == "name" else TAG.get("company", "[公司]")
+            if masked == ent:
+                continue
+            if cnt >= 2:
+                text = text.replace(ent, masked)
+            else:
+                pos = text.find(ent)
+                if pos >= 0:
+                    text = text[:pos] + masked + text[pos + len(ent):]
+            stats["name" if label == "name" else "company"] += 1
+        return text, stats
+
+
+def _cn_layer_chunks(text, size):
+    """按句子边界切块，避免跨句切坏实体。"""
+    if len(text) <= size:
+        return [text]
+    out = []
+    i = 0
+    while i < len(text):
+        end = min(i + size, len(text))
+        if end < len(text):
+            for sep in ("\n\n", "\n", "。", "；", "！", "？"):
+                cut = text.rfind(sep, i, end)
+                if cut > i + size // 2:
+                    end = cut + len(sep)
+                    break
+        out.append(text[i:end])
+        i = end
+    return out
+
+
+def _cn_ner_mask(text):
+    """中文 NER 层入口：返回 (新文本, 命中统计)。"""
+    if not CN_NER_ENABLED:
+        _CN_LLM_STATE.update(state="已关闭(CN_NER_ENABLED=False)", detail="")
+        return text or "", {}
+    layer = _CnNerLayer.shared()
+    if text and not layer._pipe:
+        layer._ensure()
+    if not layer._pipe:
+        return text or "", {}
+    return layer.mask(text)
+
+
+# ---------------------------------------------------------------------------
+# ③ 英文 LLM 层（OpenAI 兼容，零第三方依赖：标准库 urllib 调用）
+# ---------------------------------------------------------------------------
+_EN_TAG = {
+    "person": None, "name": None,
+    "company": "[公司]", "organization": "[公司]", "law_firm": "[公司]",
+    "email": "[邮箱]", "phone": "[手机号]", "telephone": "[电话]", "fax": "[电话]",
+    "address": "[地址]", "url": "[网址]", "website": "[网址]",
+    "id_card": "[身份证]", "idcard": "[身份证]", "passport": "[护照]",
+    "credit_code": "[统一代码]", "bank_account": "[银行卡]", "bankcard": "[银行卡]",
+    "secret": "[密钥]", "api_key": "[密钥]", "token": "[密钥]",
+    "username": "[账号]", "account": "[账号]", "date": "[日期]", "amount": "[金额]",
+}
+_EN_LLM_SYSTEM = (
+    "You are a PII/redaction assistant for English legal documents. "
+    "Return ONLY a JSON object with no markdown fences: "
+    '{"entities": [{"original": <exact substring in the text>, '
+    '"type": <one of person|company|email|phone|address|url|id_card|bank_account|'
+    "credit_code|secret|username|amount|date>}]}. "
+    "Include every sensitive entity you find; keep 'original' byte-exact to the input."
+)
+
+def _en_llm_call(prompt):
+    import json as _json
+    import urllib.request as _req
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": _EN_LLM_SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0,
+    }
+    req = _req.Request(
+        LLM_BASE_URL.rstrip("/") + "/chat/completions",
+        data=_json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + LLM_API_KEY},
+        method="POST")
+    with _req.urlopen(req, timeout=LLM_TIMEOUT) as r:
+        data = _json.loads(r.read().decode("utf-8"))
+    content = data["choices"][0]["message"]["content"]
+    start = content.find("{")
+    end = content.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    parsed = _json.loads(content[start:end + 1])
+    return parsed.get("entities") or []
+
+
+def _en_llm_cover(etype, ent):
+    tag = _EN_TAG.get(etype)
+    if tag is None:                      # person/name
+        if any("\u4e00" <= c <= "\u9fff" for c in ent):
+            return _mask_person(ent)
+        if len(ent) <= 2:
+            return "[PERSON]" if len(ent) > 1 else ent
+        return ent[0] + "*" * (len(ent) - 1)
+    return tag
+
+
+def _en_llm_mask(text):
+    """英文 LLM 层入口：处理含拉丁字母的文本块，返回 (新文本, 命中统计)。"""
+    stats = {}
+    if not LLM_ENABLED:
+        _EN_LLM_STATE.update(state="已关闭(LLM_ENABLED=False)",
+                             detail="英文文本启用方法见 readme / 使用说明")
+        return text or "", stats
+    if not LLM_API_KEY:
+        _EN_LLM_STATE.update(state="已启用但未配置 API Key",
+                             detail="请设置环境变量 LDP_LLM_API_KEY（及 LDP_LLM_BASE_URL/LDP_LLM_MODEL）")
+        return text or "", stats
+    if not text or not any(ch.isascii() and ch.isalpha() for ch in text):
+        _EN_LLM_STATE.update(state="已启用(%s)：本次无英文文本，跳过" % LLM_MODEL, detail="")
+        return text or "", stats
+    try:
+        items = _en_llm_call(text[:12000])
+    except Exception as e:
+        _EN_LLM_STATE.update(state="已启用(%s)：调用失败" % LLM_MODEL, detail=str(e)[:300])
+        return text or "", stats
+    hit = 0
+    for it in items or []:
+        try:
+            ent = str(it.get("original", "") or "").strip()
+            etype = str(it.get("type", "") or "").strip()
+        except Exception:
+            continue
+        if len(ent) < 2 or not etype:
+            continue
+        # 英文层只处理含拉丁字符的命中；纯中文交给 NER/正则层
+        if not any(ch.isascii() and ch.isalnum() for ch in ent):
+            continue
+        if any(w in ent for w in _CN_ORG_STOP) and etype in ("company", "organization"):
+            continue
+        cover = _en_llm_cover(etype, ent)
+        if cover == ent:
+            continue
+        cnt = text.count(ent)
+        if cnt >= 2:
+            text = text.replace(ent, cover)
+        elif cnt == 1:
+            pos = text.find(ent)
+            text = text[:pos] + cover + text[pos + len(ent):]
+        else:
+            continue
+        key = "llm_" + etype
+        stats[key] = stats.get(key, 0) + 1
+        hit += 1
+    _EN_LLM_STATE.update(state="已启用(%s)：本次命中 %d 处" % (LLM_MODEL, hit), detail="")
+    return text, stats
+
+
+# ---------------------------------------------------------------------------
+# 三层检测统一入口
+# ---------------------------------------------------------------------------
+def mask_with_layers(text):
+    """三层检测遮盖入口（正文用）：
+    白名单保护 → ②中文NER层 → ①正则规则层 → 合同专项/还原在调用方完成。
+    返回 (遮盖后文本, 统计 dict)；统计的 name/company 已含两层命中。
+    """
+    if not MASK_ENABLED or not text:
+        if MASK_ENABLED:
+            if CN_NER_ENABLED:
+                _CnNerLayer.shared()._ensure()
+        return text or "", {}
+    stats = {}
+    prot, tokens = _protect_whitelist(text)
+    ner_text, ner_stats = _cn_ner_mask(prot)
+    for k, v in ner_stats.items():
+        stats[k] = stats.get(k, 0) + v
+    rule_text, rule_stats = mask_text(ner_text)
+    for k, v in rule_stats.items():
+        stats[k] = stats.get(k, 0) + v
+    text = _restore_whitelist(rule_text, tokens)
+    return text, stats
+
+
+def layer_status_text():
+    """三层检测当前启用状态（写运行报告 / 控制台）。"""
+    cn = _CN_LLM_STATE.get("state", "")
+    if CN_NER_ENABLED and cn in ("待检测", ""):
+        _CnNerLayer.shared()._ensure()
+        cn = _CN_LLM_STATE.get("state", "未知")
+    if not CN_NER_ENABLED:
+        cn = "已关闭(CN_NER_ENABLED=False)"
+    ll = _EN_LLM_STATE.get("state", "")
+    if ll in ("待检测", ""):
+        _en_llm_mask("")  # 触发一次状态预检（不加载任何模型）
+        ll = _EN_LLM_STATE.get("state", "未知")
+    return "三层检测：① 正则规则层 ✓ | ② 中文NER层(CLUENER): %s | ③ 英文LLM层(可选): %s" % (cn, ll)
 
 
 # =====================================================================
@@ -1929,7 +2293,7 @@ def process_one_task(src_path, task, stat):
             os.path.getmtime(src_path)).isoformat()
 
     # ---- 脱敏正文（只影响 md） ----
-    masked_body, stats = mask_text(clean)
+    masked_body, stats = mask_with_layers(clean)   # 三层检测：白名单→中文NER→正则规则
     if kind_label in EXTRA_MASK_TYPES:  # 合同文本专项：船名/日期/金额
         masked_body, _extra_stat = mask_contract_extra(masked_body)
         for _k, _v in _extra_stat.items():
@@ -1995,6 +2359,7 @@ def write_report(out_root, stat, errors, notes, ok_list, started, targets_desc):
              f"幂等跳过     : {stat.get('skipped', 0)}",
              f"失败         : {stat.get('failed', 0)}",
              f"本次耗时     : {(datetime.datetime.now() - started).total_seconds():.1f}s",
+             f"检测层       : {stat.get('layers', '')}",
              "-" * 70]
     for rel in ok_list:
         lines.append(f"  [OK] {rel}")
@@ -2092,8 +2457,11 @@ def run(args):
         except Exception as e:
             print(f"[警告] metadata.json 重建失败（{t['target']}）：{e}")
 
+    layers_txt = layer_status_text()
+    stat["layers"] = layers_txt
     print("\n" + "=" * 60)
     print(f"  完成：转换 {stat['converted']} / 幂等跳过 {stat['skipped']} / 失败 {stat['failed']}")
+    print(f"  {layers_txt}")
     print("=" * 60)
     targets_desc = sorted({target_label_of(t["kb"], t["sub"]) for t in valid})
     rep = write_report(valid[0]["target"] if valid else KB_ROOT, stat, errors, notes,
